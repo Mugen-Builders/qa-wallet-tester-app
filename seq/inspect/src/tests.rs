@@ -345,7 +345,7 @@ async fn the_follower_restores_follows_and_recovers() {
 
     let shared = Arc::new(Shared::default());
     let client = reqwest::Client::new();
-    let base = serve(http::router(shared.clone())).await;
+    let base = serve(http::router(shared.clone(), None)).await;
     // nothing is answered before the follower has a state
     assert_eq!(inspect(&client, &base, &APP.to_string(), b"state").await.0, 503);
     assert_eq!(client.get(format!("{base}/readyz")).send().await.unwrap().status(), 503);
@@ -403,4 +403,90 @@ async fn the_follower_restores_follows_and_recovers() {
 
     assert!(!follower.is_finished());
     follower.abort();
+}
+
+async fn cors_probe(client: &reqwest::Client, url: &str, method: reqwest::Method, origin: &str) -> (u16, Option<String>) {
+    let mut request = client.request(method.clone(), url).header("origin", origin);
+    if method == reqwest::Method::OPTIONS {
+        request = request
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "content-type");
+    }
+    let response = request.send().await.expect("cors probe");
+    let allowed = response
+        .headers()
+        .get("access-control-allow-origin")
+        .map(|v| v.to_str().unwrap().to_string());
+    (response.status().as_u16(), allowed)
+}
+
+#[test]
+fn cors_origins_are_parsed_strictly() {
+    use http::{CorsOrigins, parse_cors_origins};
+    assert_eq!(parse_cors_origins(" * "), Ok(CorsOrigins::Any));
+    let Ok(CorsOrigins::List(list)) = parse_cors_origins("https://wallet.example, http://localhost:5173,https://wallet.example")
+    else { panic!("a list") };
+    assert_eq!(list, ["https://wallet.example", "http://localhost:5173"]);
+    assert!(parse_cors_origins("http://[::1]:5173").is_ok());
+    for bad in ["", "wallet.example", "https://", "https://wallet.example/", "https://a.example/path",
+                "https://user@a.example", "ftp://a.example", "https://a.example,", "*,https://a.example", "null"] {
+        assert!(parse_cors_origins(bad).is_err(), "{bad:?} must be refused");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cors_headers_follow_the_configured_origins() {
+    use http::{CorsOrigins, parse_cors_origins};
+    use reqwest::Method;
+    const PAGE: &str = "http://localhost:5173";
+    const OTHER: &str = "https://evil.example";
+    let client = reqwest::Client::new();
+    // No engine behind these servers: every inspect is a 503, which a page must still be able to read.
+    let inspect_url = |base: &str| format!("{base}/inspect/{APP}");
+
+    // unset: today's server, no header anywhere and no preflight
+    let base = serve(http::router(Arc::new(Shared::default()), None)).await;
+    assert_eq!(cors_probe(&client, &inspect_url(&base), Method::POST, PAGE).await, (503, None));
+    assert_eq!(cors_probe(&client, &format!("{base}/healthz"), Method::GET, PAGE).await, (200, None));
+    assert_eq!(cors_probe(&client, &inspect_url(&base), Method::OPTIONS, PAGE).await, (405, None));
+
+    // a list: only its origins are named, on answers, refusals and preflights alike
+    let base = serve(http::router(Arc::new(Shared::default()), Some(parse_cors_origins(PAGE).unwrap()))).await;
+    let allowed = Some(PAGE.to_string());
+    assert_eq!(cors_probe(&client, &inspect_url(&base), Method::POST, PAGE).await, (503, allowed.clone()));
+    assert_eq!(cors_probe(&client, &format!("{base}/healthz"), Method::GET, PAGE).await, (200, allowed.clone()));
+    assert_eq!(cors_probe(&client, &format!("{base}/readyz"), Method::GET, PAGE).await, (503, allowed.clone()));
+    assert_eq!(cors_probe(&client, &format!("{base}/nowhere"), Method::GET, PAGE).await, (404, allowed.clone()));
+    assert_eq!(cors_probe(&client, &inspect_url(&base), Method::GET, PAGE).await, (405, allowed.clone()));
+    assert_eq!(cors_probe(&client, &inspect_url(&base), Method::POST, OTHER).await, (503, None));
+    assert_eq!(cors_probe(&client, &inspect_url(&base), Method::OPTIONS, OTHER).await, (200, None));
+    let preflight = client
+        .request(Method::OPTIONS, inspect_url(&base))
+        .header("origin", PAGE)
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", "content-type")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), 200);
+    let header = |name: &str| preflight.headers().get(name).map(|v| v.to_str().unwrap().to_lowercase());
+    assert_eq!(header("access-control-allow-origin"), allowed);
+    assert!(header("access-control-allow-methods").unwrap().contains("post"));
+    assert_eq!(header("access-control-allow-headers").as_deref(), Some("*"));
+    assert_eq!(header("access-control-allow-credentials"), None);
+    assert!(header("vary").unwrap().contains("origin"));
+    // the body limit refusal comes from inside the layer and is readable too
+    let big = client
+        .post(inspect_url(&base))
+        .header("origin", PAGE)
+        .body(vec![b'a'; http::MAX_PAYLOAD_BYTES + 1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!((big.status().as_u16(), big.headers().get("access-control-allow-origin").is_some()), (413, true));
+
+    // any origin
+    let base = serve(http::router(Arc::new(Shared::default()), Some(CorsOrigins::Any))).await;
+    assert_eq!(cors_probe(&client, &inspect_url(&base), Method::POST, OTHER).await, (503, Some("*".to_string())));
+    assert_eq!(cors_probe(&client, &inspect_url(&base), Method::OPTIONS, OTHER).await, (200, Some("*".to_string())));
 }

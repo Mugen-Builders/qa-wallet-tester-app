@@ -19,11 +19,12 @@ use clap::Parser;
 #[derive(Parser)]
 #[command(name = "qa-wallet-inspect", about = "Inspect server following a qa-wallet sequencer")]
 struct Args {
-    /// The sequencer's HTTP endpoint (http://host:port).
+    /// The sequencer's internal HTTP listener (http://host:port; its `--internal-http-addr`, which
+    /// serves /history, /latest_snapshot and /ws/subscribe since sequencer alpha.11).
     #[arg(long, env = "QA_INSPECT_SEQUENCER_URL")]
     sequencer_url: String,
-    /// Where inspects are served.
-    #[arg(long, env = "QA_INSPECT_HTTP_ADDR", default_value = "127.0.0.1:3001")]
+    /// Where inspects are served (not 3001: the sequencer's internal listener defaults to it).
+    #[arg(long, env = "QA_INSPECT_HTTP_ADDR", default_value = "127.0.0.1:3002")]
     http_addr: SocketAddr,
     /// Scratch directory for snapshot downloads [default: QA_ENGINE_WORKDIR, else the system's]
     #[arg(long, env = "QA_INSPECT_WORK_DIR")]
@@ -31,6 +32,10 @@ struct Args {
     /// Largest snapshot archive accepted from the sequencer, in bytes.
     #[arg(long, env = "QA_INSPECT_MAX_SNAPSHOT_BYTES", default_value_t = 1 << 30)]
     max_snapshot_bytes: u64,
+    /// Web origins allowed to read the answers from a browser: `*` or a comma separated list such
+    /// as `https://wallet.example,http://localhost:5173` [default: none, no CORS headers]
+    #[arg(long, env = "QA_INSPECT_CORS_ORIGINS", value_parser = http::parse_cors_origins)]
+    cors_origins: Option<http::CorsOrigins>,
 }
 
 async fn shutdown_signal() {
@@ -70,7 +75,7 @@ async fn main() -> ExitCode {
             max_snapshot_bytes: args.max_snapshot_bytes,
         },
     ));
-    let server = axum::serve(listener, http::router(shared.clone()))
+    let server = axum::serve(listener, http::router(shared.clone(), args.cors_origins))
         .with_graceful_shutdown(shutdown_signal());
     eprintln!("qa-wallet-inspect: serving inspects on {}", args.http_addr);
 

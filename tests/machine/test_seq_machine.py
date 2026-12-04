@@ -1,8 +1,8 @@
 """Machine tests of the sequencer variant: the stored template built from cartesi-seq.toml, driven
 one input per process with the host cartesi-machine like test_machine.py. Inputs from the batch
 submitter (anvil account 9) are SSZ batches; everything else is a direct input that waits in the
-scheduler's queue until a frame covers it. Needs `.cartesi/image` from `cartesi build -c
-cartesi-seq.toml` (or QA_IMAGE), cartesi-machine 0.22.0 and Foundry's cast.
+scheduler's queue until a frame covers it. Needs `.cartesi/image` from `make seq-image`
+(`cartesapp build --config-file cartesi-seq.toml`, or QA_IMAGE), cartesi-machine 0.23.0 and Foundry's cast.
 """
 import json
 import os
@@ -21,7 +21,7 @@ FEE_100 = 2  # fee::to_linear(100) in token units (seq/guest/tests/fold.rs pins 
 @pytest.fixture(scope="module")
 def m():
     if not os.path.isdir(IMAGE):
-        pytest.skip(f"no stored machine at {IMAGE} (cartesi build -c cartesi-seq.toml)")
+        pytest.skip(f"no stored machine at {IMAGE} (make seq-image)")
     if not h.image_has_range(IMAGE, "config"):
         pytest.skip(f"{IMAGE} is not the sequencer variant (no `config` range)")
     machine = h.Machine(image=IMAGE)
@@ -60,7 +60,7 @@ def test_ranges_keep_the_accounts_drive_provable(m):
     cfg = h.image_config(m.image)
     ranges = {d["label"]: d for d in cfg["nvram"]}
     assert ranges["state"]["start"] == 0x8C000000 and ranges["state"]["length"] == 64 << 20
-    assert ranges["state"]["start"] >> 22 == 560  # [withdrawal.config].accounts_drive_start_index
+    assert ranges["state"]["start"] >> 22 == 560  # the accounts drive start index of the withdrawal config
     assert ranges["config"]["start"] == 0x90000000 and ranges["config"]["length"] == 4096
     f, _ = m.read_range("config")
     cfgrange = f.read()
@@ -108,6 +108,11 @@ def test_invalid_batches_are_dropped_with_a_report(m):
     above_inclusion = h.batch(2, [h.frame(200)])
     r = m.advance(above_inclusion, sender=h.SEQUENCER, block=112)
     assert r.accepted and r.reports == [b"scheduler dropped invalid batch"]
+    # sequencer alpha.11+: a frame fee_price above MAX_EXPONENT rejects the whole batch (the
+    # guest's fold is the riscv64 build of the same sequencer-core as the host's)
+    fee_out_of_range = h.batch(2, [h.frame(110, 0xFFFF)])
+    r = m.advance(fee_out_of_range, sender=h.SEQUENCER, block=113)
+    assert r.accepted and r.reports == [b"scheduler dropped invalid batch"] and r.outputs == []
     assert state(m)["scheduler"]["next_batch_nonce"] == 2
 
 

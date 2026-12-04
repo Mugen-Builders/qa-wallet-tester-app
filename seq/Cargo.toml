@@ -13,11 +13,11 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-sequencer-core = { git = "https://github.com/cartesi/sequencer", tag = "v0.1.0-alpha.10" }
-c-app-engine = { git = "https://github.com/cartesi/sequencer", tag = "v0.1.0-alpha.10" }
-c-app-sequencer = { git = "https://github.com/cartesi/sequencer", tag = "v0.1.0-alpha.10" }
-alloy-primitives = { version = "1.6", features = ["k256"] }
-alloy-sol-types = "1.6"
+sequencer-core = { git = "https://github.com/cartesi/sequencer", tag = "v0.1.0-alpha.12" }
+c-app-engine = { git = "https://github.com/cartesi/sequencer", tag = "v0.1.0-alpha.12" }
+c-app-sequencer = { git = "https://github.com/cartesi/sequencer", tag = "v0.1.0-alpha.12" }
+alloy-primitives = { version = "1.7", features = ["k256"] }
+alloy-sol-types = "1.7"
 ssz = { package = "ethereum_ssz", version = "0.10" }
 k256 = "0.13.4"
 tokio = "1.53"

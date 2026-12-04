@@ -3,14 +3,14 @@
 #   make                 guest build (inside the riscv64 builder image; what the Dockerfile runs)
 #   make host            native build against the libcmt mock + libcma built from source
 #   make host-test       native unit tests + mock-rollup end-to-end check (needs cast)
-#   make image           `cartesi build` (needs Docker with riscv64 emulation; see docs/build.md)
+#   make image           `cartesapp build` (needs Docker with riscv64 emulation; see docs/build.md)
 #
 # Sequencer variant (docs/sequencer.md):
 #   make seq-host        the sequencer binary with libqawallet linked (seq/host, cargo + libclang + cmake)
 #   make seq-inspect     the inspect follower of that sequencer (seq/inspect); seq-inspect-test runs its tests
 #   make seq-test        cargo tests of the scheduler fold over the C seam (fee port, batches, user ops)
 #   make seq-guest-lib   cross-builds the fold staticlib for riscv64 on the host (the Dockerfile does the same)
-#   make seq-image       `cartesi build -c cartesi-seq.toml`
+#   make seq-image       `cartesapp build --config-file cartesi-seq.toml`
 #   make seq-cycle0      the machine stored at mcycle 0 (release asset), from the seq build's config
 #   make seq-kit         build/qa-wallet-seq-devnet-linux-<arch>.tar.gz: binaries + images + devnet state (docs/sequencer-kit.md)
 #
@@ -114,7 +114,7 @@ host-test: host
 	tests/host/mock_e2e.sh $(host_BIN)
 
 # Pinned dependency sources for host builds (network).
-GUEST_TOOLS_TAG ?= v0.18.0
+GUEST_TOOLS_TAG ?= v0.18.1
 LIBCMA_TAG ?= v0.1.0-alpha.11
 deps:
 	@mkdir -p third-party
@@ -125,9 +125,9 @@ deps:
 
 # The sequencer variant adds the rollups-contracts devnet (anvil state + deployment addresses,
 # tests/sequencer and the devnet kit) and the pinned crates.
-ANVIL_DUMP := cartesi-rollups-contracts-3.0.0-alpha.10-anvil-1.5.1
-ANVIL_DUMP_URL := https://github.com/cartesi/rollups-contracts/releases/download/v3.0.0-alpha.10/$(ANVIL_DUMP).tar.gz
-ANVIL_DUMP_SHA256 := fb38dc6e1faf238a152453dfd351ae5899d99fd35e9c675b4dce97cd6b05a68b
+ANVIL_DUMP := cartesi-rollups-contracts-3.0.0-beta.1-anvil-1.5.1
+ANVIL_DUMP_URL := https://github.com/cartesi/rollups-contracts/releases/download/v3.0.0-beta.1/$(ANVIL_DUMP).tar.gz
+ANVIL_DUMP_SHA256 := e33bd8d641533667257046ca5c7626fdf265d3e617fabdd44ba589653e6fadc0
 ANVIL_DUMP_DIR := third-party/$(ANVIL_DUMP)
 seq-deps:
 	@mkdir -p third-party
@@ -137,8 +137,11 @@ seq-deps:
 	cargo fetch --locked --manifest-path $(SEQ_MANIFEST)
 
 # ---------------------------------------------------------------------------- image
+# cartesapp 1.6.0 builds the template (the Cartesi CLI 2.0.0-beta.1 reads the same tomls for
+# run/send/deposit). The kernel is the host one (LINUX_BIN, machine-linux-image v0.21.0).
+CARTESAPP ?= cartesapp
 image:
-	cartesi build
+	$(CARTESAPP) build --machine-config ram_image=$(LINUX_BIN)
 
 # ---------------------------------------------------------------------------- sequencer (seq/)
 # cargo needs libclang for bindgen (apt libclang-dev, or LIBCLANG_PATH) and cmake for the host.
@@ -173,22 +176,22 @@ seq-guest-lib:
 # The 4 KiB config range of the devnet build: the batch submitter (anvil account 9) and the
 # accounts-drive token (TestUsdc), each 20 bytes, then zeros.
 DEVNET_SEQUENCER ?= a0Ee7A142d267C1f36714E4a8F75612F20a79720
-DEVNET_TOKEN ?= 7a051EDffC0884cd88d4a377F4C87BE074CF6c81
+DEVNET_TOKEN ?= dCA18148a57e1A3891114a418aF219e7cB6e321e
 seq/config-devnet.bin:
 	printf '%s%s' "$(DEVNET_SEQUENCER)" "$(DEVNET_TOKEN)" | xxd -r -p > $@ && truncate -s 4096 $@
 
 seq-image: seq/config-devnet.bin
-	cartesi build -c cartesi-seq.toml
+	$(CARTESAPP) build --config-file cartesi-seq.toml --machine-config ram_image=$(LINUX_BIN)
 
-# Stores the seq build's machine at mcycle 0 (docs/sequencer.md): the CLI config is reduced to the
-# fields a fresh instantiation needs, then the machine is built but not run.
+# Stores the seq build's machine at mcycle 0 (docs/sequencer.md): the built config is reduced to the
+# fields a fresh instantiation needs (the `config` range from cartesapp's .cartesi/config.bin), then
+# the machine is built but not run.
 SEQ_CYCLE0 := build/seq/cycle0
 LINUX_BIN ?= /usr/share/cartesi-machine/images/linux.bin
 # jq: keep the boot strings and the ranges, name their files; drop everything a fresh machine recomputes.
-SEQ_CYCLE0_FILTER := (.config // .) | {dtb: {bootargs: .dtb.bootargs, init: .dtb.init, entrypoint: .dtb.entrypoint}, ram: {length: .ram.length, backing_store: {data_filename: $$linux}}, flash_drive: (.flash_drive | map({label, start, length, read_only, backing_store: {data_filename: ($$root + "/" + .label + (if .label == "root" then ".ext2" else ".sqfs" end))}})), nvram: (.nvram | map({label, start, length, read_only} + (if .label == "config" then {backing_store: {data_filename: ($$root + "/config.raw")}} else {} end)))}
+SEQ_CYCLE0_FILTER := (.config // .) | {dtb: {bootargs: .dtb.bootargs, init: .dtb.init, entrypoint: .dtb.entrypoint}, ram: {length: .ram.length, backing_store: {data_filename: $$linux}}, flash_drive: (.flash_drive | map({label, start, length, read_only, backing_store: {data_filename: ($$root + "/" + .label + (if .label == "root" then ".ext2" else ".sqfs" end))}})), nvram: (.nvram | map({label, start, length, read_only} + (if .label == "config" then {backing_store: {data_filename: ($$root + "/config.bin")}} else {} end)))}
 seq-cycle0:
 	@mkdir -p build/seq && rm -rf $(SEQ_CYCLE0)
-	[ ! -f ".cartesi/config.raw" ] && [ -f ".cartesi/config.bin" ] && ln -sr .cartesi/config.bin .cartesi/config.raw || echo "config.raw found"
 	jq --arg root "$(abspath .cartesi)" --arg linux "$(LINUX_BIN)" '$(SEQ_CYCLE0_FILTER)' .cartesi/image/config.json > build/seq/cycle0.json
 	cartesi-machine --load-config=build/seq/cycle0.json,format:json --max-mcycle=0 --initial-hash --store=$(SEQ_CYCLE0)
 

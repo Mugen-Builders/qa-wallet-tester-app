@@ -1,5 +1,5 @@
 """Machine tests: run the stored template under the host cartesi-machine CLI, one input per
-process, and check outputs byte for byte. Needs `.cartesi/image` (`cartesi build`) and Foundry's
+process, and check outputs byte for byte. Needs `.cartesi/image` (`make image`, i.e. `cartesapp build`) and Foundry's
 `cast`. Run: /opt/venv/bin/pytest tests/machine -v   (or any python3 + pytest)
 """
 import json
@@ -23,7 +23,7 @@ IMAGE = os.environ.get("QA_IMAGE", str(h.ROOT / ".cartesi" / "image"))
 @pytest.fixture(scope="module")
 def m():
     if not os.path.isdir(IMAGE):
-        pytest.skip(f"no stored machine at {IMAGE} (cartesi build)")
+        pytest.skip(f"no stored machine at {IMAGE} (make image)")
     if h.image_has_range(IMAGE, "config"):
         pytest.skip(f"{IMAGE} is the sequencer variant (test_seq_machine.py covers it)")
     machine = h.Machine(image=IMAGE)
@@ -155,7 +155,7 @@ def test_largest_input_is_echoed_intact(m):
     assert len(r.outputs) == 1 and len(r.outputs[0]) == MAX_OUTPUT
     assert h.notice_payload(r.outputs[0]) == data
     # one byte more does not fit the RX buffer: the emulator refuses the input before the app sees
-    # it (no echo, no report; the CLI still exits 0 on this emulator build)
+    # it (no echo, no report; cartesi-machine 0.23 logs that its delivery "is a no-op" and exits 0)
     r = m.advance(data + b"\x00", commit=False)
     assert "exceeds" in r.text() and r.outputs == [] and r.reports == []
     # the machine keeps serving

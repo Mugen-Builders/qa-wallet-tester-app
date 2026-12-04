@@ -7,13 +7,14 @@ use std::sync::atomic::Ordering;
 use alloy_primitives::{Address, hex};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use sequencer_core::application::Application;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::follow::Shared;
 
@@ -28,8 +29,39 @@ struct AppState {
     in_flight: Arc<Semaphore>,
 }
 
-pub fn router(shared: Arc<Shared>) -> Router {
-    Router::new()
+/// The web origins whose pages may read the answers (`--cors-origins`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CorsOrigins {
+    Any,
+    List(Vec<HeaderValue>),
+}
+
+/// `*`, or a comma separated list of `scheme://host[:port]` origins as a browser sends them.
+pub fn parse_cors_origins(text: &str) -> Result<CorsOrigins, String> {
+    if text.trim() == "*" {
+        return Ok(CorsOrigins::Any);
+    }
+    let mut origins = Vec::new();
+    for origin in text.split(',').map(str::trim) {
+        let rest = origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+            .ok_or_else(|| format!("origin {origin:?} must start with http:// or https://"))?;
+        // the browser's Origin header has no path, query or user info, and the match is exact
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.:[]".contains(&b)) {
+            return Err(format!("origin {origin:?} must be scheme://host[:port] and nothing else"));
+        }
+        let value = HeaderValue::from_str(origin).map_err(|e| format!("origin {origin:?}: {e}"))?;
+        if !origins.contains(&value) {
+            origins.push(value);
+        }
+    }
+    Ok(CorsOrigins::List(origins))
+}
+
+/// `cors` is None for the plain server: no CORS header is sent and a preflight is a 405.
+pub fn router(shared: Arc<Shared>, cors: Option<CorsOrigins>) -> Router {
+    let router = Router::new()
         .route("/inspect/{application}", post(inspect))
         .layer(DefaultBodyLimit::max(MAX_PAYLOAD_BYTES))
         .route("/healthz", get(|| async { StatusCode::OK }))
@@ -37,7 +69,20 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .with_state(AppState {
             shared,
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
-        })
+        });
+    let Some(origins) = cors else { return router };
+    // Outermost, so refusals (404, 413, 429, 503) are readable by the page too. No credentials:
+    // the answers are public state.
+    router.layer(
+        CorsLayer::new()
+            .allow_origin(match origins {
+                CorsOrigins::Any => AllowOrigin::any(),
+                CorsOrigins::List(list) => AllowOrigin::list(list),
+            })
+            .allow_methods([Method::GET, Method::POST])
+            .allow_headers(Any)
+            .max_age(std::time::Duration::from_secs(3600)),
+    )
 }
 
 fn error(status: StatusCode, message: &str) -> Response {
