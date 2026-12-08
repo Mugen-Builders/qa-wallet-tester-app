@@ -31,7 +31,9 @@ values. They come from two places, and the second wins:
 
 Nothing in them may be a secret: either way they reach the browser, and `config.env` is public by
 construction, so never copy a file holding other variables there. A missing or malformed variable
-makes the page show which one instead of starting. `VITE_NODE_URL` (the rollups node's JSON-RPC)
+makes the page show which one instead of starting. `VITE_RPC_URL` and `VITE_CHAIN_NAME` are
+optional when viem knows the chain id: the page then reads Ethereum through viem's default public
+endpoint for it (rate-limited: set your own for real use). `VITE_NODE_URL` (the rollups node's JSON-RPC)
 turns on claiming and may be empty. The follower must allow the page's origin (`--cors-origins` /
 `QA_INSPECT_CORS_ORIGINS`, see `docs/sequencer.md`).
 

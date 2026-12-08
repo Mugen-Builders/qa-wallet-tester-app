@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { expect, type Browser, type Page } from '@playwright/test';
-import { createPublicClient, createWalletClient, defineChain, http, parseAbi, type Address, type Hex } from 'viem';
+import { createPublicClient, createWalletClient, http, parseAbi, type Address, type Hex } from 'viem';
 import { mnemonicToAccount } from 'viem/accounts';
 import { accountId, encodeTransfer, type Asset, type Move } from '../src/lib/codec';
 import { loadEnv } from 'vite';
@@ -10,7 +10,7 @@ import { SequencerClient, USER_OP_TYPES, pinnedDomain, type SignedUserOp } from 
 
 // the same variables the dev server reads: .env files of frontend/, overridden by the process environment
 export const cfg = configFromEnv(loadEnv('development', fileURLToPath(new URL('..', import.meta.url)), 'VITE_'));
-const chain = defineChain({ id: cfg.chainId, name: cfg.chainName, nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 }, rpcUrls: { default: { http: [cfg.rpcUrl] } } });
+const chain = cfg.chain;
 
 /** anvil's dev accounts; 0 deploys, 9 is the batch submitter. */
 export const dev = (index: number) => mnemonicToAccount('test test test test test test test test test test test junk', { addressIndex: index });

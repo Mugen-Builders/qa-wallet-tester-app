@@ -307,12 +307,32 @@ describe('config', () => {
     expect(c.nodeUrl).toBeNull();
     expect(c.tokens).toEqual([{ kind: 'erc20', address: token }]);
     expect(c.collections).toEqual([{ kind: 'erc721', address: token }]);
-    expect(c.chainName).toBe('Chain 31337');
+    expect(c.chainName).toBe('Anvil');
+    expect(c.chain.id).toBe(31337);
+    expect(c.chain.rpcUrls.default.http).toEqual(['http://127.0.0.1:8545']);
     const more = configFromEnv({ ...good, VITE_NODE_URL: 'https://node.example/rpc/', VITE_CHAIN_NAME: 'Sepolia', VITE_ERC20_TOKENS: `${vectors.app},${token}`, VITE_ERC1155_COLLECTIONS: vectors.app });
     expect(more.nodeUrl).toBe('https://node.example/rpc');
     expect(more.chainName).toBe('Sepolia');
     expect(more.tokens.map((t) => t.address)).toEqual([token, vectors.app]);
     expect(more.collections[1]).toEqual({ kind: 'erc1155', address: vectors.app });
+  });
+  it('falls back to the default endpoint of a chain viem knows', () => {
+    const { VITE_RPC_URL: _unused, ...noRpc } = good;
+    const sepolia = configFromEnv({ ...noRpc, VITE_CHAIN_ID: '11155111' });
+    expect(sepolia.chainName).toBe('Sepolia');
+    expect(sepolia.rpcUrl).toMatch(/^https:\/\//);
+    expect(sepolia.chain.rpcUrls.default.http).toEqual([sepolia.rpcUrl]);
+    expect(sepolia.chain.blockExplorers?.default.url).toContain('etherscan');
+    // an explicit endpoint and name win, on a known chain too
+    const own = configFromEnv({ ...noRpc, VITE_CHAIN_ID: '11155111', VITE_RPC_URL: 'https://rpc.example/x/', VITE_CHAIN_NAME: 'Mine' });
+    expect(own.rpcUrl).toBe('https://rpc.example/x');
+    expect(own.chain.rpcUrls.default.http).toEqual(['https://rpc.example/x']);
+    expect(own.chain.name).toBe('Mine');
+    // a chain viem does not know needs the endpoint
+    expect(() => configFromEnv({ ...noRpc, VITE_CHAIN_ID: '987654321' })).toThrow('VITE_RPC_URL');
+    const custom = configFromEnv({ ...good, VITE_CHAIN_ID: '987654321' });
+    expect(custom.chainName).toBe('Chain 987654321');
+    expect(custom.chain.nativeCurrency.symbol).toBe('ETH');
   });
   it('refuses a bad one and names the variable', () => {
     for (const [name, value] of [
@@ -324,6 +344,7 @@ describe('config', () => {
       ['VITE_SEQUENCER_URL', 'ftp://x'],
       ['VITE_INSPECT_URL', 'javascript:alert(1)'],
       ['VITE_NODE_URL', 'not a url'],
+      ['VITE_RPC_URL', 'ws://x'],
       ['VITE_ERC721_PORTAL_ADDRESS', undefined],
       ['VITE_ERC20_TOKENS', `${token},nope`],
     ] as const) {

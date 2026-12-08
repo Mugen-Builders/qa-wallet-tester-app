@@ -8,7 +8,7 @@ import '@fontsource/inter/700.css';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { defineChain, http } from 'viem';
+import { http } from 'viem';
 import { WagmiProvider, createConfig } from 'wagmi';
 import { injected } from 'wagmi/connectors';
 import { App } from './App';
@@ -45,12 +45,7 @@ function fatal(message: string) {
 }
 
 function start(cfg: AppConfig) {
-  const chain = defineChain({
-    id: cfg.chainId,
-    name: cfg.chainName,
-    nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
-    rpcUrls: { default: { http: [cfg.rpcUrl] } },
-  });
+  const chain = cfg.chain;
   const wagmi = createConfig({ chains: [chain], connectors: [injected()], transports: { [chain.id]: http(cfg.rpcUrl) } });
   const env: Env = { cfg, wagmi, l1: new L1(wagmi, cfg), seq: new SequencerClient(cfg.sequencerUrl), inspect: new InspectClient(cfg.inspectUrl, cfg.app) };
   const queryClient = new QueryClient({ defaultOptions: { queries: { refetchOnWindowFocus: false } } });

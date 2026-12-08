@@ -4,12 +4,16 @@
 //   - start time: the page fetches config.env from where it is served, a plain KEY=VALUE file
 //     that the server of a released build provides, so one build serves any deployment.
 // .env.example lists the variables; scripts/dev-stack.sh writes .env.local for the local devnet.
-import { getAddress, isAddress, type Address } from 'viem';
+import { defineChain, getAddress, isAddress, type Address, type Chain } from 'viem';
+import * as viemChains from 'viem/chains';
 
 export interface AppConfig {
   chainId: number;
   chainName: string;
+  /** Where the page reads Ethereum: VITE_RPC_URL, or the default endpoint viem has for the chain. */
   rpcUrl: string;
+  /** viem's definition of the chain when it has one, with the name and endpoint above. */
+  chain: Chain;
   /** The sequencer's public listener: POST /tx, GET /fee, /nonce, /domain. */
   sequencerUrl: string;
   /** qa-wallet-inspect, started with --cors-origins for this page's origin. */
@@ -72,6 +76,14 @@ function addresses(env: Env, name: string): Address[] {
     .filter((a) => !seen.has(a) && !!seen.add(a));
 }
 
+/** viem's own definition of a chain (currency, explorers, default RPC), if it has one. */
+export function knownChain(chainId: number): Chain | undefined {
+  // several definitions can share an id (31337: Anvil, Foundry, Hardhat): the first one is as good
+  return (Object.values(viemChains) as unknown[]).find(
+    (c): c is Chain => typeof c === 'object' && c !== null && (c as Chain).id === chainId && !!(c as Chain).rpcUrls?.default?.http?.[0],
+  );
+}
+
 export function configFromEnv(env: Env): AppConfig {
   const address = (name: string) => toAddress(required(env, name), name);
   const url = (name: string) => toUrl(required(env, name), name);
@@ -82,10 +94,22 @@ export function configFromEnv(env: Env): AppConfig {
   const feeToken = address('VITE_FEE_TOKEN_ADDRESS');
   const tokens = addresses(env, 'VITE_ERC20_TOKENS').filter((a) => a !== feeToken);
   const node = read(env, 'VITE_NODE_URL');
+  const known = knownChain(chainId);
+  const chainName = read(env, 'VITE_CHAIN_NAME') ?? known?.name ?? `Chain ${chainId}`;
+  const rpcOverride = read(env, 'VITE_RPC_URL');
+  const rpcUrl =
+    rpcOverride !== undefined
+      ? toUrl(rpcOverride, 'VITE_RPC_URL')
+      : (known?.rpcUrls.default.http[0] ?? fail('VITE_RPC_URL', `is not set, and chain ${chainId} has no default endpoint`));
+  const rpcUrls = { default: { http: [rpcUrl] } };
+  const chain = known
+    ? { ...known, name: chainName, rpcUrls }
+    : defineChain({ id: chainId, name: chainName, nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 }, rpcUrls });
   return {
     chainId,
-    chainName: read(env, 'VITE_CHAIN_NAME') ?? `Chain ${chainId}`,
-    rpcUrl: url('VITE_RPC_URL'),
+    chainName,
+    rpcUrl,
+    chain,
     sequencerUrl: url('VITE_SEQUENCER_URL'),
     inspectUrl: url('VITE_INSPECT_URL'),
     nodeUrl: node === undefined ? null : toUrl(node, 'VITE_NODE_URL'),
