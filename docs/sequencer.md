@@ -301,7 +301,8 @@ uses exactly this, see [frontend/README.md](../frontend/README.md#claiming-withd
 `qa-wallet-seq-cycle0.tar.gz` (machine at mcycle 0, devnet submitter and token in the `config` range),
 `qa-wallet-seq-genesis-devnet.tar.gz` (booted to the yield, the devnet template),
 `qa-wallet-seq-app.sqfs`, and `qa-wallet-sequencer-linux-amd64.tar.gz` (the host sequencer and
-`qa-wallet-genesis`), with sha256 files, next to the classic assets.
+`qa-wallet-genesis`), with sha256 files, next to the classic assets. `qa-wallet-frontend.tar.gz` is the
+browser wallet, configured where it is served (`frontend/README.md`).
 
 ### The devnet kit
 

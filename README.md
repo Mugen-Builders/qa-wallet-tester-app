@@ -55,7 +55,8 @@ No helper scripts: every job is done with the provided tools, and the docs say h
 - [docs/sequencer-kit.md](docs/sequencer-kit.md): the README of the devnet kit (`make seq-kit`, a
   release asset): host binaries + images + devnet state, and the anvil walkthrough.
 - [frontend/README.md](frontend/README.md): the browser wallet (React) over the sequencer and
-  `qa-wallet-inspect`; `scripts/dev-stack.sh` starts the local stack it talks to.
+  `qa-wallet-inspect`; `scripts/dev-stack.sh` starts the local stack it talks to. Its build is the
+  release asset `qa-wallet-frontend.tar.gz`, configured by an env file where it is served.
 
 ## Layout
 

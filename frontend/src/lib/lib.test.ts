@@ -14,7 +14,7 @@ import {
   nonceQuery,
   parseAccountId,
 } from './codec';
-import { configFromEnv } from './config';
+import { configFromEnv, mergeEnv, parseEnvFile } from './config';
 import { dayLabel, duration, formatAmount, parseAmount, parseWhole } from './format';
 import { InspectClient, InspectError } from './inspect';
 import {
@@ -329,6 +329,43 @@ describe('config', () => {
     ] as const) {
       expect(() => configFromEnv({ ...good, [name]: value }), `${name}=${value}`).toThrow(name);
     }
+  });
+  it('lets the values read at start override the built ones', () => {
+    const built = { ...good, VITE_CHAIN_NAME: 'Built', MODE: 'production' };
+    const merged = mergeEnv(built, { VITE_CHAIN_ID: '11155111', VITE_CHAIN_NAME: '  ', VITE_NODE_URL: '', MODE: 'x', OTHER: 'y' });
+    expect(merged).toEqual({ ...built, VITE_CHAIN_ID: '11155111' });
+    expect(configFromEnv(merged).chainId).toBe(11155111);
+    expect(built.VITE_CHAIN_ID).toBe('31337');
+    expect(mergeEnv(built, {})).toEqual(built);
+    // a page built without any value is configured entirely at start
+    const file = Object.entries(good).map(([k, v]) => `${k}=${v}`).join('\n');
+    expect(configFromEnv(mergeEnv({ MODE: 'production' }, parseEnvFile(file))).app).toBe(vectors.app);
+  });
+  it('reads an env file', () => {
+    const text = [
+      '# a comment',
+      '',
+      'VITE_CHAIN_ID=31337',
+      'VITE_CHAIN_NAME="Anvil devnet"  # quoted',
+      "export VITE_RPC_URL='http://127.0.0.1:8545'",
+      'VITE_SEQUENCER_URL = http://127.0.0.1:3000 # bare, with a comment',
+      'VITE_INSPECT_URL=http://host/path#fragment\r',
+      'VITE_NODE_URL=',
+      'VITE_OTHER=Chain of two words',
+      'PATH=/usr/bin',
+      'vite_lower=1',
+      '<!doctype html><script>VITE_X=1</script>',
+    ].join('\n');
+    expect(parseEnvFile(text)).toEqual({
+      VITE_CHAIN_ID: '31337',
+      VITE_CHAIN_NAME: 'Anvil devnet',
+      VITE_RPC_URL: 'http://127.0.0.1:8545',
+      VITE_SEQUENCER_URL: 'http://127.0.0.1:3000',
+      VITE_INSPECT_URL: 'http://host/path#fragment',
+      VITE_NODE_URL: '',
+      VITE_OTHER: 'Chain of two words',
+    });
+    expect(parseEnvFile('<!doctype html>\n<html><body>VITE_CHAIN_ID=1</body></html>')).toEqual({});
   });
 });
 

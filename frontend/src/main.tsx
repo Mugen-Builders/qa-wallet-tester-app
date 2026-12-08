@@ -30,7 +30,7 @@ function fatal(message: string) {
         <div className="welcome-panel" style={{ gridColumn: '1 / -1' }}>
           <div className="welcome-card">
             <h2>This page isn't set up yet</h2>
-            <p>The wallet was built without a complete configuration, so it does not know which app or network to use. Set the VITE_* variables (see .env.example) and build again.</p>
+            <p>The wallet has no complete configuration, so it does not know which app or network to use. Set the VITE_* variables (see .env.example): in config.env next to a released build, or before building.</p>
             <p className="text-muted small mono">{message}</p>
             <div className="btn-row">
               <button className="btn btn-primary tall" onClick={() => window.location.reload()}>
@@ -67,10 +67,4 @@ function start(cfg: AppConfig) {
   );
 }
 
-let cfg: AppConfig | null = null;
-try {
-  cfg = loadConfig();
-} catch (e) {
-  fatal(e instanceof ConfigError ? e.message : 'the configuration could not be read');
-}
-if (cfg) start(cfg);
+loadConfig().then(start, (e: unknown) => fatal(e instanceof ConfigError ? e.message : 'the configuration could not be read'));

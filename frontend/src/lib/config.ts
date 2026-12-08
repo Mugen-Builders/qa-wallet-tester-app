@@ -1,7 +1,9 @@
-// The deployment the page talks to, read from VITE_* environment variables: Vite takes them from
-// the process environment and from .env files (.env, .env.local, .env.<mode>) when `npm run dev`
-// or `npm run build` runs, so they are fixed in the built page. .env.example lists them;
-// scripts/dev-stack.sh writes .env.local for the local devnet.
+// The deployment the page talks to, read from VITE_* variables. Two sources, the second wins:
+//   - build time: Vite takes them from the process environment and from .env files (.env,
+//     .env.local, .env.<mode>) when `npm run dev` or `npm run build` runs, and fixes them in the page;
+//   - start time: the page fetches config.env from where it is served, a plain KEY=VALUE file
+//     that the server of a released build provides, so one build serves any deployment.
+// .env.example lists the variables; scripts/dev-stack.sh writes .env.local for the local devnet.
 import { getAddress, isAddress, type Address } from 'viem';
 
 export interface AppConfig {
@@ -106,7 +108,44 @@ export function configFromEnv(env: Env): AppConfig {
   };
 }
 
-/** The configuration this page was built (or is being served by `npm run dev`) with. */
-export function loadConfig(): AppConfig {
-  return configFromEnv(import.meta.env);
+/**
+ * The VITE_* assignments of an env file: `NAME=value` lines, optionally after `export`, the value
+ * bare or in single or double quotes; a bare value ends at " #". Anything else is skipped, so a
+ * server that answers a missing file with its HTML page yields nothing.
+ */
+export function parseEnvFile(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const raw of text.split(/\r?\n/)) {
+    const m = /^\s*(?:export\s+)?(VITE_[A-Za-z0-9_]+)\s*=(.*)$/.exec(raw);
+    if (!m) continue;
+    const name = m[1] as string;
+    const rest = (m[2] as string).trim();
+    const quoted = /^(["'])(.*?)\1\s*(?:#.*)?$/.exec(rest);
+    out[name] = quoted ? (quoted[2] as string) : rest.replace(/\s+#.*$/, '').trim();
+  }
+  return out;
+}
+
+/** Build-time values overlaid with the ones read at start; an empty value overrides nothing. */
+export function mergeEnv(built: Env, runtime: Record<string, string>): Env {
+  const merged: Env = { ...built };
+  for (const [name, value] of Object.entries(runtime)) {
+    if (name.startsWith('VITE_') && value.trim() !== '') merged[name] = value;
+  }
+  return merged;
+}
+
+/** config.env next to the page; absent or unreadable: no values. */
+async function fetchEnvFile(): Promise<Record<string, string>> {
+  try {
+    const res = await fetch(new URL('config.env', document.baseURI), { cache: 'no-store' });
+    return res.ok ? parseEnvFile(await res.text()) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** The configuration of this page: what it was built with, overridden by config.env. */
+export async function loadConfig(): Promise<AppConfig> {
+  return configFromEnv(mergeEnv(import.meta.env, await fetchEnvFile()));
 }

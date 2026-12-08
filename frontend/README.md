@@ -18,21 +18,54 @@ In MetaMask add the network `http://127.0.0.1:8545`, chain id 31337. Never use a
 
 ## Configuration
 
-The page is configured with `VITE_*` environment variables; `.env.example` lists them all with
-the devnet's values. Vite reads them when `npm run dev` or `npm run build` runs, from the process
-environment first and then from `.env.local`, `.env.<mode>` and `.env` in this directory, so a
-deployment is either
+The page is configured with `VITE_*` variables; `.env.example` lists them all with the devnet's
+values. They come from two places, and the second wins:
 
-```sh
-cp .env.example .env.production && $EDITOR .env.production && npm run build
-# or, in CI, with the variables in the environment:
-VITE_CHAIN_ID=11155111 VITE_APP_ADDRESS=0x… … npm run build
+1. **When it is built.** Vite reads them when `npm run dev` or `npm run build` runs, from the
+   process environment first and then from `.env.local`, `.env.<mode>` and `.env` in this
+   directory, and compiles them into `dist/`.
+2. **When it starts.** The page fetches `config.env` from where it is served: a plain env file,
+   `VITE_NAME=value` lines as in `.env.example` (comments, quotes and `export` are understood;
+   other lines are ignored). In the sources it has no values; whoever serves a build replaces it,
+   so one build serves any deployment.
+
+Nothing in them may be a secret: either way they reach the browser, and `config.env` is public by
+construction, so never copy a file holding other variables there. A missing or malformed variable
+makes the page show which one instead of starting. `VITE_NODE_URL` (the rollups node's JSON-RPC)
+turns on claiming and may be empty. The follower must allow the page's origin (`--cors-origins` /
+`QA_INSPECT_CORS_ORIGINS`, see `docs/sequencer.md`).
+
+### Serving a released build
+
+Each release carries `qa-wallet-frontend.tar.gz` (the contents of `dist/`, built with no variable
+set) and its `.sha256`. In an image that has Python:
+
+```dockerfile
+ARG QA_WALLET_VERSION=<release, without the v>
+ARG QA_WALLET_FRONTEND_SHA256=<first field of qa-wallet-frontend.tar.gz.sha256>
+ADD --checksum=sha256:${QA_WALLET_FRONTEND_SHA256} \
+    https://github.com/Mugen-Builders/qa-wallet-tester-app/releases/download/v${QA_WALLET_VERSION}/qa-wallet-frontend.tar.gz /tmp/fe.tar.gz
+RUN mkdir -p /srv/qa-wallet && tar -xzf /tmp/fe.tar.gz -C /srv/qa-wallet && rm /tmp/fe.tar.gz
+EXPOSE 8081
 ```
 
-They are compiled into `dist/`: one build serves one deployment, and nothing in them may be a
-secret. A missing or malformed variable makes the page show which one instead of starting.
-`VITE_NODE_URL` (the rollups node's JSON-RPC) turns on claiming and may be empty. The follower
-must allow the page's origin (`--cors-origins` / `QA_INSPECT_CORS_ORIGINS`, see `docs/sequencer.md`).
+Then put the deployment's env file at `/srv/qa-wallet/config.env` (mount or copy it) and serve the
+directory:
+
+```sh
+python3 -m http.server 8081 --bind 0.0.0.0 --directory /srv/qa-wallet
+```
+
+or, to take the variables from the service's environment instead of a file:
+
+```sh
+sh -c 'env | grep "^VITE_" > /srv/qa-wallet/config.env; exec python3 -m http.server 8081 --bind 0.0.0.0 --directory /srv/qa-wallet'
+```
+
+Any static server does: the page has no client-side routes, so no rewrite rule is needed. The page
+asks for `config.env` without using the cache; the other files have hashed names.
+
+To bake the values in instead: `cp .env.example .env.production`, edit it, `npm run build`.
 
 ## Claiming withdrawals
 
