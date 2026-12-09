@@ -6,6 +6,8 @@ import { defineConfig } from 'vitest/config';
 // when it is built (scripts/dev-stack.sh writes .env.local for the local devnet), and overridden
 // by public/config.env, an env file that the server of a released build replaces.
 export default defineConfig({
+  // relative asset URLs: the page works at a domain root and under a path (GitHub Pages: /<repo>/)
+  base: './',
   plugins: [react()],
   server: { host: '127.0.0.1', port: 5173, strictPort: true },
   preview: { host: '127.0.0.1', port: 5173, strictPort: true },

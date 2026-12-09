@@ -67,6 +67,24 @@ sh -c 'env | grep "^VITE_" > /srv/qa-wallet/config.env; exec python3 -m http.ser
 Any static server does: the page has no client-side routes, so no rewrite rule is needed. The page
 asks for `config.env` without using the cache; the other files have hashed names.
 
+### Publishing to GitHub Pages
+
+`.github/workflows/publish-frontend-pages.yml` builds the page and publishes it to the
+repository's Pages site on a push to `main` that touches `frontend/`, or when run by hand. Its
+`config.env` is written from every `VITE_*` **variable** (not secret) the job sees: organization,
+repository, and those of the GitHub environment it runs in (`Main`, or the one named when running
+it by hand). To set it up:
+
+1. Settings > Pages > Source: "GitHub Actions".
+2. Settings > Environments > Main > Environment variables: the `VITE_*` names of `.env.example`
+   (`VITE_CHAIN_ID` and `VITE_APP_ADDRESS` are checked by the workflow; the page names any other
+   that is missing).
+3. Start `qa-wallet-inspect` with the Pages origin in `--cors-origins`
+   (`https://<owner>.github.io`, without the path).
+
+Pages is served over https, so the sequencer, inspect, node and RPC URLs must be https too:
+browsers block plain-http requests from an https page, except to `localhost`/`127.0.0.1`.
+
 To bake the values in instead: `cp .env.example .env.production`, edit it, `npm run build`.
 
 ## Claiming withdrawals
