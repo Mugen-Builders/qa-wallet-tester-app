@@ -6,6 +6,7 @@ needs nothing but the emulator, the kernel, the image under .cartesi/image and F
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -24,10 +25,10 @@ SEQUENCER_KEY = "0x2a871d0798f97d79848a013d4936a73bf4cc922c825d33c1cf7073dff6d40
 SIGNER = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
 SIGNER_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
 MAX_WAIT_BLOCKS = 1200
-TOKEN = "0x7a051EDffC0884cd88d4a377F4C87BE074CF6c81"
-ERC20_PORTAL = "0x3332DE61a8BB9aC84893b2f552Fe81C9a6dC5419"
-ETHER_PORTAL = "0x035b11Be55656c6cfC822D1CaE568C1Af2e497b0"
-ERC721_PORTAL = "0x397c352d18DFf47CC8a6143403142cf7afd5Ff7E"
+TOKEN = "0xdCA18148a57e1A3891114a418aF219e7cB6e321e"
+ERC20_PORTAL = "0x42a32B3bB9d7BB2C804d5a4341a202Cf7d385F35"
+ETHER_PORTAL = "0xC7829a00574B87F34C57F836816EC5A860509faC"
+ERC721_PORTAL = "0xD6ca09e7aE4479959b4b4798686D9AE32aa500f1"
 
 VOUCHER_SEL = bytes.fromhex("237a816f")
 NOTICE_SEL = bytes.fromhex("c258d6e5")
@@ -44,19 +45,14 @@ SIGNATURES = {
 EVM_ADVANCE = "EvmAdvance(uint256,address,address,uint256,uint256,uint256,uint256,bytes)"
 
 
-def _advance_index_options() -> tuple:
-    """The `--cmio-advance-state` option names for the input index range: emulator 0.22.0 builds
-    differ (`input_file_index_begin` vs the older `input_index_begin`); read them from --help."""
-    try:
-        text = subprocess.run(["cartesi-machine", "--help"], capture_output=True, text=True).stdout
-    except OSError:
-        text = ""
-    if "input_file_index_begin" in text:
-        return "input_file_index_begin", "input_file_index_end"
-    return "input_index_begin", "input_index_end"
+# cartesi-machine 0.23: the `--cmio-advance-state` input range is input_file_index_begin/_end
+# (end exclusive), and "%o" in output/rejected_output/output_proof is the *global* output index.
+INDEX_BEGIN, INDEX_END = "input_file_index_begin", "input_file_index_end"
 
 
-INDEX_BEGIN, INDEX_END = _advance_index_options()
+def _by_last_number(path: str) -> int:
+    """Sort key: the last number in a file name (lexical order breaks at 10 outputs)."""
+    return int(re.findall(r"\d+", os.path.basename(path))[-1])
 
 
 def _hex(v) -> str:
@@ -195,6 +191,11 @@ def checksum(address: str) -> str:
     return p.stdout.strip()
 
 
+def stored_hash(image) -> str:
+    return subprocess.run(["cartesi-machine-stored-hash", str(image)], capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
 def image_config(image) -> dict:
     cfg = json.load(open(os.path.join(image, "config.json")))
     return cfg.get("config", cfg)
@@ -262,7 +263,12 @@ class Machine:
         work = os.path.join(self.tmp, f"work-{self.runs}")
         self.runs += 1
         os.makedirs(work)
-        new_image = os.path.join(work, "new_image")
+        # cartesi-machine 0.23: a rejected advance under --revert-mode=none aborts the run
+        # ("rollback did not restore the input boundary"). --revert-mode=stored reverts for real:
+        # the run works on its own copy loaded with sharing:all, which ends holding the committed
+        # state of an accepted input or, after a rejection, the state before it.
+        run_image = os.path.join(work, "machine")
+        shutil.copytree(self.image, run_image)
         if block is not None:
             self.block = block
         if raw is None:
@@ -275,7 +281,7 @@ class Machine:
             f"rejected_output:{work}/input-%i-rejected-%o.bin",
             f"report:{work}/input-%i-report-%o.bin",
             f"outputs_merkle_root:{work}/input-%i-outputs-merkle-root.bin",
-            f"outputs_merkle_root_proof:{work}/input-%i-outputs-merkle-root-proof.json",
+            f"outputs_merkle_root_proof:{work}/outputs-merkle-root-proof.json",  # one per epoch (0.23)
             f"output_proof:{work}/output-%o-input-%i-proof.json",
             "format:json",
             f"{INDEX_BEGIN}:{self.index}",
@@ -284,38 +290,46 @@ class Machine:
         ]
         if self.last_proof is not None and check_root:
             fields.append(f"last_output_proof:{self.last_proof}")
-        # no --assert-rolling-template here: newer 0.22.0 builds make it assert an *empty* outputs
-        # root (a template check), which any input with outputs would fail; the rolling root is
-        # verified by check_outputs_merkle_root and last_output_proof instead.
-        args = [f"--store={new_image}", "--revert-mode=none", "--final-hash",
-                "--cmio-advance-state=" + ",".join(fields)]
+        root = f"{work}/input-{self.index}-outputs-merkle-root.bin"
+        hash_file = f"{work}/final-hash.bin"
+        cmd = ["cartesi-machine", f"--load={run_image},sharing:all", "--revert-mode=stored",
+               f"--final-hash={hash_file}", "--cmio-advance-state=" + ",".join(fields)]
         if max_mcycle is not None:
-            args.append(f"--max-mcycle={max_mcycle}")
-        p = self._run(args, timeout=timeout)
+            cmd.append(f"--max-mcycle={max_mcycle}")
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         res = Result(p.returncode, p.stdout, p.stderr)
-        for f in sorted(glob.glob(f"{work}/input-{self.index}-output-*.bin")):
+        for f in sorted(glob.glob(f"{work}/input-{self.index}-output-*.bin"), key=_by_last_number):
             res.outputs.append(open(f, "rb").read())
-        for f in sorted(glob.glob(f"{work}/input-{self.index}-rejected-*.bin")):
+        for f in sorted(glob.glob(f"{work}/input-{self.index}-rejected-*.bin"), key=_by_last_number):
             res.rejected_outputs.append(open(f, "rb").read())
         for f in sorted(glob.glob(f"{work}/input-{self.index}-report-*.bin"),
                         key=lambda x: int(x.rsplit("-", 1)[1].split(".")[0])):
             res.reports.append(open(f, "rb").read())
-        root = f"{work}/input-{self.index}-outputs-merkle-root.bin"
         if os.path.exists(root):
             res.outputs_root = open(root, "rb").read()
-        for line in p.stdout.splitlines():
-            if "Final hash" in line or line.startswith("final hash"):
-                res.final_hash = line.split(":")[-1].strip()
+        if os.path.exists(hash_file):
+            res.final_hash = "0x" + open(hash_file, "rb").read().hex()
+        if res.accepted:
+            # the machine left behind must be a rolling template whose tx buffer holds this root
+            chk = subprocess.run(["cartesi-machine", f"--load={run_image}",
+                                  f"--assert-rolling-template=outputs_merkle_root:{root}"],
+                                 capture_output=True, text=True, timeout=timeout)
+            assert chk.returncode == 0, "not a rolling template after the input:\n" + chk.stdout + chk.stderr
+        elif p.returncode == 0 and "rx-rejected" in p.stdout + p.stderr:
+            # a rejected input leaves no trace: the machine is the one before it, bit for bit
+            assert stored_hash(run_image) == stored_hash(self.image), "rejected input was not reverted"
         # the CLI resumes the outputs Merkle tree from the proof of the last *output* of the last run
         proofs = sorted(glob.glob(f"{work}/output-*-input-{self.index}-proof.json"),
                         key=lambda x: int(os.path.basename(x).split("-")[1]))
-        if commit and res.accepted and os.path.isdir(new_image):
+        if commit and res.accepted:
             shutil.rmtree(self.image)
-            shutil.copytree(new_image, self.image)
+            os.rename(run_image, self.image)
             if proofs:
                 self.last_proof = proofs[-1]
             self.index += 1
             self.block += 1
+        else:
+            shutil.rmtree(run_image, ignore_errors=True)
         return res
 
     def inspect(self, payload: bytes, timeout=600):

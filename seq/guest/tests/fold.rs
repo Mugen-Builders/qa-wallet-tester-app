@@ -13,7 +13,7 @@ use k256::ecdsa::signature::hazmat::PrehashSigner;
 use qawallet_seq_guest::*;
 use sequencer_core::batch::{Batch, Frame, WireUserOp};
 use sequencer_core::fee::{MAX_EXPONENT, fee_to_linear};
-use sequencer_core::scheduler::input_domain;
+use sequencer_core::build_input_domain;
 use sequencer_core::user_op::UserOp;
 use ssz::Encode;
 
@@ -25,8 +25,8 @@ unsafe extern "C" {
 }
 
 const SEQUENCER: Address = address!("0xa0Ee7A142d267C1f36714E4a8F75612F20a79720");
-const ERC20_PORTAL: Address = address!("0x3332DE61a8BB9aC84893b2f552Fe81C9a6dC5419");
-const TOKEN: Address = address!("0x7a051EDffC0884cd88d4a377F4C87BE074CF6c81");
+const ERC20_PORTAL: Address = address!("0x42a32B3bB9d7BB2C804d5a4341a202Cf7d385F35");
+const TOKEN: Address = address!("0xdCA18148a57e1A3891114a418aF219e7cB6e321e");
 const APP: Address = address!("0xabababababababababababababababababababab");
 const CHAIN_ID: u64 = 31337;
 
@@ -183,7 +183,7 @@ fn signer(seed: u8) -> (SigningKey, Address) {
 }
 
 fn sign(key: &SigningKey, sender: Address, nonce: u32, max_fee: u16, data: Vec<u8>) -> WireUserOp {
-    let domain = input_domain(CHAIN_ID, APP);
+    let domain = build_input_domain(CHAIN_ID, APP);
     let op = UserOp {
         nonce,
         max_fee,
@@ -356,6 +356,45 @@ fn signed_user_ops_execute_consume_nonces_and_pay_fees() {
     let out = fold.process(SEQUENCER, 40, &batch(4, vec![frame(40, 100, vec![replay])]));
     assert_eq!(out.kind, QASEQ_BATCH_EXECUTED);
     assert!(fold.outputs().is_empty(), "nonce 2 was consumed by the failed op");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_frame_fee_price_above_max_exponent_rejects_the_whole_batch() {
+    // sequencer alpha.11+ (commit ad9c493): any frame with fee_price > MAX_EXPONENT rejects the
+    // batch before anything drains; on alpha.10 the frame's user ops failed validation one by one
+    // and the batch still executed and consumed its nonce.
+    let dir = temp_dir("fee-range");
+    configure(&dir);
+    let state = genesis(&dir);
+    let mut fold = Fold::new(&state);
+    let user = address!("0x1111111111111111111111111111111111111111");
+
+    let out = fold.process(ERC20_PORTAL, 10, &erc20_deposit(user, 1_000_000));
+    assert_eq!(out.kind, QASEQ_DIRECT_ENQUEUED);
+
+    // the only frame out of range
+    let out = fold.process(SEQUENCER, 12, &batch(0, vec![frame(10, MAX_EXPONENT + 1, vec![])]));
+    assert_eq!(
+        (out.kind, out.reject_reason),
+        (QASEQ_BATCH_REJECTED, QASEQ_REJECT_FEE_PRICE_OUT_OF_RANGE)
+    );
+    assert!(fold.outputs().is_empty());
+    assert_eq!((fold.queued(), fold.next_nonce()), (1, 0), "nothing drained, nonce not consumed");
+
+    // a valid head frame does not save a batch whose tail frame is out of range
+    let out = fold.process(
+        SEQUENCER,
+        12,
+        &batch(0, vec![frame(10, 0, vec![]), frame(11, u16::MAX, vec![])]),
+    );
+    assert_eq!(out.reject_reason, QASEQ_REJECT_FEE_PRICE_OUT_OF_RANGE);
+    assert_eq!((fold.queued(), fold.next_nonce()), (1, 0));
+
+    // MAX_EXPONENT itself is still in range: the same nonce now executes and drains the deposit
+    let out = fold.process(SEQUENCER, 12, &batch(0, vec![frame(10, MAX_EXPONENT, vec![])]));
+    assert_eq!(out.kind, QASEQ_BATCH_EXECUTED);
+    assert_eq!((fold.queued(), fold.next_nonce()), (0, 1));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

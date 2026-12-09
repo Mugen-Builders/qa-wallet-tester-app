@@ -1,0 +1,77 @@
+name: publish-frontend-pages
+run-name: Publishing the QA wallet page to GitHub Pages
+on:
+  push:
+    branches: [main]
+    paths: ['frontend/**', '.github/workflows/publish-frontend-pages.yml']
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: GitHub environment whose VITE_* variables configure the page
+        default: Main
+
+# The page is built with no configuration compiled in; its configuration is the config.env file
+# published next to it (frontend/README.md). That file is written here from every VITE_* variable
+# visible to the job: organization, repository and the environment's own (Settings > Environments >
+# <name> > Environment variables), so a new variable needs no change to this file.
+# They are variables, not secrets: config.env is public.
+# Once per repository: Settings > Pages > Source: "GitHub Actions".
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.environment || 'Main' }}
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Write config.env from the VITE_* variables
+        env:
+          VARS_JSON: ${{ toJSON(vars) }}
+        run: |
+          {
+            echo "# written by .github/workflows/publish-frontend-pages.yml from GitHub variables"
+            printf '%s' "$VARS_JSON" | jq -r '
+              to_entries[] | select(.key | startswith("VITE_"))
+              | "\(.key)=\"\(.value | gsub("[\r\n]+"; " "))\""'
+          } > public/config.env
+          cat public/config.env
+          for name in VITE_CHAIN_ID VITE_APP_ADDRESS; do
+            grep -q "^$name=\"..*\"" public/config.env || { echo "::error::the variable $name is not set"; exit 1; }
+          done
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ vars.NODE_VERSION || '24' }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install, typecheck and unit tests
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Upload the page
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: frontend/dist/
+          retention-days: 2
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write # to deploy to Pages
+      id-token: write # to verify that the deployment comes from this workflow
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

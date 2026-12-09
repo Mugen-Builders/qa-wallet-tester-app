@@ -1,7 +1,7 @@
 # The sequencer variant
 
 qa-wallet-app has a second build integrated with the [Cartesi sequencer](https://github.com/cartesi/sequencer)
-(`v0.1.0-alpha.10`) the way its `examples/canonical-app` is. The same engine (`libqawallet`) runs
+(`v0.1.0-alpha.12`) the way its `examples/canonical-app` is. The same engine (`libqawallet`) runs
 in two places:
 
 - **inside the machine** (`qa-wallet-seq`, `cartesi-seq.toml`): the C++ driver owns the rollup
@@ -66,18 +66,19 @@ libcma's own file mode byte for byte and reopens a machine-built region on the h
 make deps seq-deps                 # pinned C libraries, the devnet anvil state, cargo fetch
 make host-test                     # engine + C seam unit tests and the mock e2e
 make seq-host                      # seq/target/release/qa-wallet-sequencer (needs libclang, cmake)
+make seq-inspect                   # seq/target/release/qa-wallet-inspect, the inspect follower (same needs)
 make seq-test                      # cargo tests of the fold over the seam (every fee exponent, batches, user ops)
-make seq-image                     # cartesi build -c cartesi-seq.toml  -> .cartesi/image (devnet genesis)
-cartesi hash                       # the devnet template hash
+make seq-image                     # cartesapp build --config-file cartesi-seq.toml -> .cartesi/image (devnet genesis)
+cartesi-machine-stored-hash .cartesi/image   # the devnet template hash
 make seq-cycle0                    # build/seq/cycle0: the same machine stored at mcycle 0
 pytest tests/machine/test_seq_machine.py -v
 pytest tests/sequencer -v          # anvil + host sequencer + machine replay (below)
 ```
 
-Host prerequisites on top of [build.md](build.md): Rust 1.95.0 with the
+Host prerequisites on top of [build.md](build.md): Rust 1.99.0 with the
 `riscv64gc-unknown-linux-musl` target (`seq/rust-toolchain.toml`), `libclang-dev` (bindgen; or
 `LIBCLANG_PATH`), `cmake` and `build-essential` (the sequencer's SQLite and TLS crates).
-`cartesi build` cross-compiles the fold in the Dockerfile's `seq-rust` stage (`rust:1.95-bookworm`
+`cartesapp build` cross-compiles the fold in the Dockerfile's `seq-rust` stage (`rust:1.99-bookworm`
 on the build platform), then links it with Alpine's riscv64 toolchain; `make seq-guest-lib` does the
 Rust half on the host. The `.cartesi/` directory holds one variant at a time (`make image` vs
 `make seq-image`); CI archives between builds.
@@ -118,17 +119,18 @@ to start (`the state was created for another batch submitter or token`).
 `tests/machine/test_seq_machine.py::test_replaced_config_range_pins_another_submitter_and_token`
 drills exactly this flow on the cycle-0 image.
 
-Reproducing the cycle-0 image from a build (what `make seq-cycle0` does): the CLI always boots to
+Reproducing the cycle-0 image from a build (what `make seq-cycle0` does): the build always boots to
 the first yield, so the stored config is reduced to the fields a fresh instantiation needs
 (`dtb.{bootargs,init,entrypoint}`, RAM, the drives and NVRAMs with their `.cartesi/` files; the
 blank `state` NVRAM needs no file) and instantiated with `cartesi-machine --load-config=...
---max-mcycle=0 --store=...`. CI checks that booting that image to its yield prints the hash of
-`cartesi hash`.
+--max-mcycle=0 --store=...`. CI checks that booting that image to its yield prints the stored
+hash of the build (`cartesi-machine-stored-hash .cartesi/image`).
 
 ## Deploy and run
 
-Deploy with the withdrawal config of `cartesi-seq.toml` (foreclosure is unchanged: the accounts
-drive is still the first 4 MiB of the `state` range at index 560):
+Deploy with the withdrawal config of `cartesi-seq.toml` (`[withdrawal]` plus the `state` NVRAM's
+`accounts_drive`; foreclosure is unchanged: the accounts drive is still the first 4 MiB of the
+`state` range at index 560):
 
 ```sh
 cast send $FACTORY 'newApplication(address,address,bytes32,address,(address,uint8,uint8,uint64,address))(address)' \
@@ -145,9 +147,15 @@ from the genesis dump.
 export CARTESI_SEQUENCER_FEE_ORACLE_FIXED_LOG_GAS_PRICE=0           # devnet: a fixed fee oracle
 qa-wallet-sequencer --state-file state setup --data-dir data --eth-rpc-url http://127.0.0.1:8545 \
     --chain-id 31337 --app-address $APP --batch-submitter-address $SEQUENCER
-qa-wallet-sequencer run --http-addr 127.0.0.1:3000 --data-dir data --eth-rpc-url http://127.0.0.1:8545 \
-    --batch-submitter-private-key $SEQUENCER_KEY
+qa-wallet-sequencer run --http-addr 127.0.0.1:3000 --internal-http-addr 127.0.0.1:3001 \
+    --data-dir data --eth-rpc-url http://127.0.0.1:8545 --batch-submitter-private-key $SEQUENCER_KEY
 ```
+
+Since sequencer alpha.11 the API is split over two listeners: the **public** one (`--http-addr`)
+serves only `POST /tx`, `GET /fee`, `/nonce` and `/domain`; the **internal** one
+(`--internal-http-addr`, default `127.0.0.1:3001`) serves `/ws/subscribe`, `/history`,
+`/finalized_state*`, `/latest_snapshot`, `/livez`, `/readyz` and `/healthz`. Followers and health
+probes point at the internal listener; keep it off public interfaces.
 
 Direct inputs are InputBox inputs and portal deposits as in [inputs.md](inputs.md); a user op is a
 JSON `POST /tx` signed with EIP-712 (`UserOp(uint32 nonce,uint16 max_fee,bytes data)`, domain
@@ -167,15 +175,90 @@ prints the amount for an exponent), so deposit first. `ledger_getNonce [address]
 nonce the engine expects; the `state` inspect report shows `scheduler.next_batch_nonce` and
 `scheduler.queued_directs` in the machine.
 
+### Inspects against the sequencer: `qa-wallet-inspect`
+
+The sequencer has no inspect route. `qa-wallet-inspect` (`seq/inspect`, `make seq-inspect`) is a
+separate process that follows it and answers inspects from the **soft-confirmed** state: the same
+engine archive behind the same seam, advanced with the sequencer's own inputs.
+
+```sh
+qa-wallet-inspect --sequencer-url http://127.0.0.1:3001 --http-addr 127.0.0.1:3002   # the internal listener
+curl -s -X POST http://127.0.0.1:3002/inspect/$APP -d '{"method":"ledger_getBalance","params":["'$USER'","'$TOKEN'"]}'
+# {"status":"Accepted","exception_payload":null,"reports":[{"payload":"0x…"}],"processed_input_count":7}
+```
+
+How it works:
+
+1. It downloads `GET /latest_snapshot`, opens it with `application_engine_from_dump` (the engine
+   takes its private working copy in `QA_ENGINE_WORKDIR`; the download is deleted) and checks the
+   input count against the snapshot's `X-Executed-Input-Count`.
+2. It subscribes to `/ws/subscribe` with the snapshot's era, recovery generation and that count,
+   and applies every message as the sequencer's own restart replay does: a direct input with
+   `{sender, block_number, payload}`, a user op with `{sender, fee, data}` and its `safe_block`,
+   each through `sequencer_core`'s `execute_*` (exactly one input of progress or a panic). A user
+   op is first validated under its signed nonce; the offset must be the engine's input count.
+3. `POST /inspect/{application}` hands the raw body (up to 2 MiB) to the engine's inspect
+   (`qawallet_live_inspect`) and returns the reports in the rollups node's JSON shape.
+   `processed_input_count` is the engine's input count behind the answer.
+
+Nothing is persisted: a restart is a new snapshot. What to expect:
+
+| situation | behaviour |
+|---|---|
+| before the first snapshot is applied, and until the history the sequencer had at that moment is replayed | `503` (`/readyz` too; `/healthz` is `200` while the process runs) |
+| the socket drops, the sequencer restarts or is away | the last state keeps answering; the follower reconnects from its own input count (pings every 15 s, 45 s of silence is a dead socket) |
+| the sequencer refuses the position with `409` (it recovered and replaced soft history, the era changed, history is unavailable) | the state is discarded, `503` until a new snapshot is followed; **`processed_input_count` can go down**: answers given from the replaced suffix were about inputs that no longer exist |
+| a feed gap, a user op that does not validate, an undecodable message, an engine error, a snapshot that does not open | the state is discarded and restored; after 3 such restores in a row the process exits non-zero rather than serve a state it cannot vouch for |
+| `{application}` is not the sequencer's app address | `404` |
+| a body over 2 MiB / more than 16 inspects in flight | `413` / `429` |
+
+Differences from an inspect on the machine, all deliberate:
+
+- the answer is about the sequencer's optimistic state, ahead of what L1 has settled;
+- `state` is the host engine's report: `"state_backend":"file"` and no `scheduler` object (the
+  follower has no scheduler: queued directs are not on the feed);
+- `status` is always `Accepted`, like `qa-wallet-seq` in the machine: a rejected query (unknown
+  method, `Account not found`, bad JSON) is told by its `{"error":…}` report. The engine's
+  inspect entry does not return the completion, and the engine is not changed for this;
+- every other report is byte for byte the machine's once the same inputs are final
+  (`tests/sequencer/test_inspect_follower.py`).
+
+Configuration: `--sequencer-url` (the sequencer's **internal** listener; `http://` only, like the
+sequencer's own client; the feed is `ws://` on the same address), `--http-addr` (default
+`127.0.0.1:3002`, since 3001 is the sequencer's internal default; the route has no
+authentication, so keep it on a trusted interface), `--work-dir` for the snapshot download (default
+`QA_ENGINE_WORKDIR`, else the system's temporary directory; during a restore it holds the archive and its unpacked
+state, about twice the state's 64 MiB, next to the engine's sparse working copy), `--max-snapshot-bytes` (default 1 GiB), each also as `QA_INSPECT_*`. The `QA_*`
+layout variables must be the sequencer's: with other sizes the snapshot does not open and the log
+says so.
+
+For a web page (the wallet frontend) to read the answers, name its origin with `--cors-origins` /
+`QA_INSPECT_CORS_ORIGINS`: `*`, or a comma separated list of exact `scheme://host[:port]` origins
+(`https://wallet.example,http://localhost:5173`). Without it no CORS header is sent and a browser
+on another origin cannot read any answer. With it, the listed origins are named on every answer,
+refusals included (`404`, `413`, `429`, `503`), preflights are answered, and credentials are never
+allowed. It is not access control: any non-browser client still reaches the route, and the answers
+are public state. The page polls: there is no push, and `processed_input_count` in each answer is
+the cheap way to see that something changed.
+
 ### Full stack on the devnet (manual)
+
+`scripts/dev-stack.sh` runs the sequencer half of this in one command for the wallet frontend: anvil
+with the beta.1 state, the application, the sequencer (3000/3001) and `qa-wallet-inspect` (3002)
+with `--cors-origins` for the frontend's origin, and it writes the frontend's `.env.local`. It
+does not start a rollups node.
 
 `cartesi run -c cartesi-seq.toml --epoch-length 10 --claim-staging-period 0` brings up anvil and
 the rollups node with the seq image; deploy nothing else (the CLI deploys the app with the withdrawal
-config), read the app address from `cartesi status`, run the sequencer against
-`http://127.0.0.1:8545` with anvil account 9's key, and send inputs. The node sees the same inputs
+config), read the app address from its output, run the sequencer against
+the devnet's anvil (`http://127.0.0.1:6751/anvil`) with anvil account 9's key, and send inputs. The node sees the same inputs
 the test replays and must reach the same NVRAM bytes; `cartesi foreclose` + the accounts-drive proof
 of [accounts-drive.md](accounts-drive.md) work unchanged on the `state` range. This procedure is
-not part of the automated tests (they stop at the machine replay).
+not part of the automated tests (they stop at the machine replay). It was run by hand for this
+variant on 2026-12-04 (template `0x43b1…d227`): the node accepted the batches, served the
+withdrawal vouchers with proofs, and `executeOutput` paid them out (the frontend's claim screen
+uses exactly this, see [frontend/README.md](../frontend/README.md#claiming-withdrawals)); the classic variant's run is in [build.md](build.md#run-on-the-devnet). Use CLI
+2.0.0-beta.1: its devnet has the beta.1 addresses the app is built with (beta.0's did not).
 
 ## Tests
 
@@ -193,7 +276,16 @@ not part of the automated tests (they stop at the machine replay).
   bytes; and, when `build/seq/cycle0` exists, the deployer flow (replaced `config` range with
   another submitter and token, booted to the yield, equal to `qa-wallet-genesis --sequencer …
   --token …`).
-- `tests/sequencer/test_e2e.py`: anvil with the rollups-contracts alpha.10 state, the app deployed
+- `make seq-inspect-test` (`seq/inspect/src/tests.rs`): feed messages execute in order and gaps,
+  malformed fields and non-validating user ops are refused; inspects leave the state untouched;
+  snapshot archives with traversal, extra, duplicate, non-regular, oversized or truncated entries
+  are refused; the follower against a stub sequencer: `503` before a state, snapshot + backlog +
+  live suffix, the route's `404`/`413`/`405`, resume after a dropped socket, and a
+  `STALE_GENERATION` refusal answered by a fresh snapshot of the replaced history.
+- `tests/sequencer/test_inspect_follower.py`: `qa-wallet-inspect` against the real sequencer: a
+  user op visible before any batch, reports equal to the machine's after the L1 replay, inspects
+  without trace, the follower's restart and the sequencer's.
+- `tests/sequencer/test_e2e.py`: anvil with the rollups-contracts beta.1 state, the app deployed
   with the withdrawal config, `qa-wallet-genesis` equal to the machine's ranges, `setup`/`run`,
   a deposit and an echoed input through the InputBox, a signed user op through `POST /tx`, batches
   landing from the submitter, every InputBox input replayed through the stored machine and the
@@ -209,11 +301,12 @@ not part of the automated tests (they stop at the machine replay).
 `qa-wallet-seq-cycle0.tar.gz` (machine at mcycle 0, devnet submitter and token in the `config` range),
 `qa-wallet-seq-genesis-devnet.tar.gz` (booted to the yield, the devnet template),
 `qa-wallet-seq-app.sqfs`, and `qa-wallet-sequencer-linux-amd64.tar.gz` (the host sequencer and
-`qa-wallet-genesis`), with sha256 files, next to the classic assets.
+`qa-wallet-genesis`), with sha256 files, next to the classic assets. `qa-wallet-frontend.tar.gz` is the
+browser wallet, configured where it is served (`frontend/README.md`).
 
 ### The devnet kit
 
-`make seq-kit` (after `make seq-host seq-image seq-cycle0`) packs everything an anvil-based test
+`make seq-kit` (after `make seq-host seq-inspect seq-image seq-cycle0`) packs everything an anvil-based test
 needs into one archive, `build/qa-wallet-seq-devnet-linux-<arch>.tar.gz`: the host binaries, the
 devnet template and the cycle-0 image, the host genesis dump (checked byte-equal to the template's
 state range while packing), the `config` range, the rollups-contracts devnet state and addresses,

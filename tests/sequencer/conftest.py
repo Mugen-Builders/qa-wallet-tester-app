@@ -1,4 +1,4 @@
-"""Fixtures for the end-to-end sequencer test: anvil with the rollups-contracts v3.0.0-alpha.10
+"""Fixtures for the end-to-end sequencer test: anvil with the rollups-contracts v3.0.0-beta.1
 devnet state, the application deployed with cartesi.toml's withdrawal config, the host genesis
 dump, and the host sequencer (`setup` then `run`). Everything is a stock tool: anvil, cast,
 cartesi-machine, the binaries this repo builds (docs/sequencer.md). Missing pieces skip the tests.
@@ -22,10 +22,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "machine"))
 import harness as h  # noqa: E402
 
 ROOT = h.ROOT
-DUMP_DIR = ROOT / "third-party" / "cartesi-rollups-contracts-3.0.0-alpha.10-anvil-1.5.1"
+DUMP_DIR = ROOT / "third-party" / "cartesi-rollups-contracts-3.0.0-beta.1-anvil-1.5.1"
 IMAGE = Path(os.environ.get("QA_IMAGE", ROOT / ".cartesi" / "image"))
 SEQUENCER_BIN = Path(os.environ.get("QA_SEQUENCER_BIN", ROOT / "seq" / "target" / "release" / "qa-wallet-sequencer"))
 GENESIS_BIN = Path(os.environ.get("QA_GENESIS_BIN", ROOT / "build" / "host" / "qa-wallet-genesis"))
+INSPECT_BIN = Path(os.environ.get("QA_INSPECT_BIN", ROOT / "seq" / "target" / "release" / "qa-wallet-inspect"))
 
 # anvil accounts: 0 deploys, 1 is the user, 9 is the batch submitter (the address in the image)
 PK0 = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
@@ -39,8 +40,8 @@ CHAIN_ID = 31337
 # ahead of the wall clock, and the sequencer treats a safe head >= seconds-per-block ahead of its
 # clock as an unusable L1 view, so the block time it is told is generous.
 SECONDS_PER_BLOCK = 6
-# cartesi.toml [withdrawal.config]
-WITHDRAWAL_CONFIG = f"({A0},0,17,560,0xB4D253c7a110241561B3eD6d632846dF7d4e9Af7)"
+# cartesi.toml [withdrawal] + the state NVRAM's accounts drive (2^17 one-leaf accounts at index 560)
+WITHDRAWAL_CONFIG = f"({A0},0,17,560,0xF223DEd6072F29C7C0FfAAfdBbE6aE8813a2134d)"
 
 
 def address_of(name: str) -> str:
@@ -97,6 +98,20 @@ class Anvil:
     def block_number(self) -> int:
         return int(self.cast("block-number"))
 
+    def safe_block_number(self) -> int:
+        return int(self.cast("block", "safe", "--field", "number"), 0)
+
+    def mine_until_safe(self, block: int, tries: int = 20):
+        """`setup` refuses an app whose deployment block is above the L1 safe head (sequencer
+        alpha.11+, DeploymentNotYetSafe); with --slots-in-an-epoch 1 the safe head trails latest
+        by a couple of blocks. Mines one block a second (see mine) until it covers `block`."""
+        for _ in range(tries):
+            if self.safe_block_number() >= block:
+                return
+            self.mine(1)
+            time.sleep(1)
+        raise RuntimeError(f"safe head {self.safe_block_number()} never reached block {block}")
+
 
 @pytest.fixture(scope="session")
 def anvil():
@@ -143,7 +158,7 @@ class Deployment:
 @pytest.fixture(scope="session")
 def deployment(anvil):
     if not (IMAGE / "config.json").is_file() or not h.image_has_range(IMAGE, "config"):
-        pytest.skip(f"{IMAGE} is not a stored sequencer-variant machine (cartesi build -c cartesi-seq.toml)")
+        pytest.skip(f"{IMAGE} is not a stored sequencer-variant machine (make seq-image)")
     f, _ = h.Machine(image=IMAGE).read_range("config", IMAGE)
     pinned = f.read(40).hex()
     f.close()
@@ -156,6 +171,7 @@ def deployment(anvil):
     app = anvil.cast("call", factory, sig, "0x" + "00" * 20, A0, template_hash, input_box, WITHDRAWAL_CONFIG)
     receipt = anvil.send(PK0, factory, sig, "0x" + "00" * 20, A0, template_hash, input_box, WITHDRAWAL_CONFIG)
     assert anvil.cast("code", app) != "0x"
+    anvil.mine_until_safe(int(receipt["blockNumber"], 16))
     return Deployment(app=app, template_hash=template_hash, input_box=input_box,
                       erc20_portal=address_of("Erc20Portal"), token=address_of("TestUsdc"),
                       block=int(receipt["blockNumber"], 16))
@@ -173,21 +189,67 @@ def genesis_dump(tmp_path_factory):
     return path
 
 
+def wait_ready(service, name: str, tries=300):
+    for _ in range(tries):
+        if service.proc.poll() is not None:
+            pytest.fail(f"{name} exited: " + open(service.log).read()[-4000:])
+        try:
+            status, _, _ = http(service.health_url + "/readyz")
+            if status == 200:
+                return
+        except (urllib.error.URLError, ConnectionError, OSError):
+            pass
+        time.sleep(0.2)
+    service.proc.kill()
+    pytest.fail(f"{name} never became ready: " + open(service.log).read()[-4000:])
+
+
+def stop(proc):
+    proc.terminate()
+    try:
+        proc.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+# Routes of the sequencer's public listener (--http-addr); everything else (/history,
+# /finalized_state*, /latest_snapshot, /ws/subscribe, /readyz, ...) is on the internal listener
+# (--internal-http-addr) since sequencer alpha.11.
+PUBLIC_ROUTES = ("/tx", "/fee", "/nonce", "/domain")
+
+
 @dataclass
 class Sequencer:
-    url: str
+    url: str           # public listener
+    internal_url: str  # internal listener
     proc: subprocess.Popen
     data_dir: str
     log: str
     outputs: list = field(default_factory=list)
+    cmd: list = field(default_factory=list)
+    env: dict = field(default_factory=dict)
+
+    @property
+    def health_url(self) -> str:
+        return self.internal_url
+
+    def base(self, route: str) -> str:
+        path = route.split("?", 1)[0]
+        return self.url if path in PUBLIC_ROUTES else self.internal_url
 
     def get(self, route: str):
-        return http(self.url + route)
+        return http(self.base(route) + route)
 
     def json(self, route: str) -> dict:
         status, _, body = self.get(route)
         assert status == 200, (route, status, body[:300])
         return json.loads(body)
+
+    def restart(self):
+        """Stops the process and runs it again on the same data directory and port."""
+        stop(self.proc)
+        self.proc = subprocess.Popen(self.cmd, env=self.env, stdout=open(self.log, "a"), stderr=subprocess.STDOUT)
+        wait_ready(self, "sequencer")
 
 
 @pytest.fixture(scope="session")
@@ -204,31 +266,78 @@ def sequencer(anvil, deployment, genesis_dump, tmp_path_factory):
                     "--eth-rpc-url", anvil.rpc, "--chain-id", str(CHAIN_ID), "--app-address", deployment.app,
                     "--batch-submitter-address", SUBMITTER, "--seconds-per-block", str(SECONDS_PER_BLOCK)],
                    check=True, env=env, stdout=log, stderr=subprocess.STDOUT)
-    port = free_port()
-    url = f"http://127.0.0.1:{port}"
-    proc = subprocess.Popen([str(SEQUENCER_BIN), "run", "--http-addr", f"127.0.0.1:{port}", "--data-dir", data_dir,
-                             "--eth-rpc-url", anvil.rpc, "--batch-submitter-private-key", SUBMITTER_KEY,
-                             "--max-batch-open-seconds", "3", "--batch-submitter-idle-poll-interval-ms", "300",
-                             "--batch-submitter-confirmation-depth", "1", "--poll-interval-ms", "300",
-                             "--seconds-per-block", str(SECONDS_PER_BLOCK)],
-                            env=env, stdout=log, stderr=subprocess.STDOUT)
-    s = Sequencer(url, proc, data_dir, str(work / "sequencer.log"))
-    for _ in range(300):
-        if proc.poll() is not None:
-            pytest.fail("sequencer exited: " + open(s.log).read()[-4000:])
-        try:
-            status, _, _ = s.get("/readyz")
-            if status == 200:
-                break
-        except (urllib.error.URLError, ConnectionError, OSError):
-            pass
-        time.sleep(0.2)
-    else:
-        proc.kill()
-        pytest.fail("sequencer never became ready: " + open(s.log).read()[-4000:])
+    port, iport = free_port(), free_port()
+    url, internal_url = f"http://127.0.0.1:{port}", f"http://127.0.0.1:{iport}"
+    cmd = [str(SEQUENCER_BIN), "run", "--http-addr", f"127.0.0.1:{port}",
+           "--internal-http-addr", f"127.0.0.1:{iport}", "--data-dir", data_dir,
+           "--eth-rpc-url", anvil.rpc, "--batch-submitter-private-key", SUBMITTER_KEY,
+           "--max-batch-open-seconds", "3", "--batch-submitter-idle-poll-interval-ms", "300",
+           "--batch-submitter-confirmation-depth", "1", "--poll-interval-ms", "300",
+           "--seconds-per-block", str(SECONDS_PER_BLOCK)]
+    proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
+    s = Sequencer(url, internal_url, proc, data_dir, str(work / "sequencer.log"), cmd=cmd, env=env)
+    wait_ready(s, "sequencer")
     yield s
-    proc.terminate()
-    try:
-        proc.wait(timeout=20)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+    stop(s.proc)
+
+
+@dataclass
+class Follower:
+    """qa-wallet-inspect following the sequencer (docs/sequencer.md)."""
+    url: str
+    proc: subprocess.Popen
+    log: str
+    cmd: list
+    env: dict
+    app: str
+
+    @property
+    def health_url(self) -> str:
+        return self.url
+
+    def inspect(self, payload: bytes, app: str | None = None):
+        """POSTs a raw inspect payload; returns (status, parsed JSON body or None)."""
+        req = urllib.request.Request(f"{self.url}/inspect/{app or self.app}", data=payload, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            try:
+                return e.code, json.loads(body)
+            except ValueError:
+                return e.code, None
+
+    def reports(self, payload: bytes) -> list:
+        status, body = self.inspect(payload)
+        assert status == 200 and body["status"] == "Accepted" and body["exception_payload"] is None, (status, body)
+        return [bytes.fromhex(r["payload"][2:]) for r in body["reports"]]
+
+    def count(self) -> int:
+        status, body = self.inspect(b"state")
+        return body["processed_input_count"] if status == 200 else -1
+
+    def restart(self):
+        stop(self.proc)
+        self.proc = subprocess.Popen(self.cmd, env=self.env, stdout=open(self.log, "a"), stderr=subprocess.STDOUT)
+        wait_ready(self, "inspect follower")
+
+
+@pytest.fixture(scope="session")
+def follower(sequencer, deployment, tmp_path_factory):
+    if not INSPECT_BIN.is_file():
+        pytest.skip(f"{INSPECT_BIN} missing (make seq-inspect)")
+    work = tmp_path_factory.mktemp("follower")
+    # the engine layout (QA_*) must be the sequencer's: both run on the defaults here
+    env = {k: v for k, v in os.environ.items() if not k.startswith("QA_")}
+    env.update({"QA_LOG": "0", "QA_ENGINE_WORKDIR": str(work)})
+    port = free_port()
+    cmd = [str(INSPECT_BIN), "--sequencer-url", sequencer.internal_url, "--http-addr", f"127.0.0.1:{port}"]
+    log = str(work / "follower.log")
+    proc = subprocess.Popen(cmd, env=env, stdout=open(log, "w"), stderr=subprocess.STDOUT)
+    f = Follower(f"http://127.0.0.1:{port}", proc, log, cmd, env, deployment.app)
+    wait_ready(f, "inspect follower")
+    yield f
+    stop(f.proc)
+    left = [p.name for p in work.iterdir() if p.name != "follower.log"]
+    assert not left, f"the follower left files behind: {left}"

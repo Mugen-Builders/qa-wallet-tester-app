@@ -195,7 +195,7 @@ void test_u256_text() {
     CHECK(u256_to_dec(U256{}) == "0");
     CHECK(!parse_u256("12x", v));
     Address a;
-    CHECK(parse_address("0x7a051EDffC0884cd88d4a377F4C87BE074CF6c81", a) && a.b[0] == 0x7a && a.b[19] == 0x81);
+    CHECK(parse_address("0xdCA18148a57e1A3891114a418aF219e7cB6e321e", a) && a.b[0] == 0xdc && a.b[19] == 0x1e);
     CHECK(!parse_address("0x1234", a));
 }
 
